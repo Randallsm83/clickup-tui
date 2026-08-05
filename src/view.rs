@@ -21,10 +21,48 @@ pub struct Row {
     pub task_index: usize,
     /// Nesting depth among *visible* ancestors only.
     pub depth: usize,
+    /// Bit `d` set means the ancestor at depth `d` still has a later sibling,
+    /// so its vertical guide must be drawn through this row.
+    pub trunk: u32,
+    /// Last among its siblings, so its guide is a corner rather than a tee.
+    pub last_child: bool,
     /// An ancestor pulled in for context, not itself assigned to the user.
     pub is_context: bool,
     pub pinned: bool,
     pub snoozed_until: Option<DateTime<Utc>>,
+}
+
+/// Deepest level that still gets a distinct guide bit. Beyond this the guides
+/// repeat rather than shifting out of a `u32`; the indent itself is unaffected.
+const MAX_GUIDE_DEPTH: usize = 30;
+
+/// Fill in each row's tree-guide shape from the DFS-ordered row list.
+///
+/// One backwards pass: a row is the last child when no later row shares its
+/// depth within the same parent, and an ancestor needs a continuation guide
+/// when it does.
+fn annotate_tree(rows: &mut [Row]) {
+    // Bit `d` set means "a later row at depth `d` is a sibling of whatever we
+    // are looking at now".
+    let mut open: u32 = 0;
+    for row in rows.iter_mut().rev() {
+        let depth = row.depth.min(MAX_GUIDE_DEPTH);
+        // Rows below this one that are deeper are its own descendants, not a
+        // later sibling of anything at or above this level.
+        open &= bits_below(depth + 1);
+        row.last_child = open & (1 << depth) == 0;
+        row.trunk = open & bits_below(depth);
+        open |= 1 << depth;
+    }
+}
+
+/// Mask of the `n` lowest bits.
+fn bits_below(n: usize) -> u32 {
+    if n >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << n) - 1
+    }
 }
 
 /// Sort key for one task, applied at every level of its ancestry path.
@@ -341,7 +379,7 @@ fn build_group(
         included.into_iter().map(|i| (path_of(i), i)).collect();
     decorated.sort_by(|a, b| a.0.cmp(&b.0));
 
-    decorated
+    let mut rows: Vec<Row> = decorated
         .into_iter()
         .map(|(_, idx)| {
             let task = &tasks[idx];
@@ -349,12 +387,18 @@ fn build_group(
             Row {
                 task_index: idx,
                 depth: depth_of(idx),
+                trunk: 0,
+                last_child: true,
                 is_context: !is_mine(task),
                 pinned: overlay.pinned,
                 snoozed_until: active_snooze(&task.id, local_state, now),
             }
         })
-        .collect()
+        .collect();
+    // The sort above put the rows in DFS order, which is what makes the tree
+    // shape derivable from the flat list.
+    annotate_tree(&mut rows);
+    rows
 }
 
 /// Flat, fuzzy-ranked search across every task regardless of group.
@@ -403,6 +447,8 @@ fn build_search_rows(
             Row {
                 task_index: idx,
                 depth: 0,
+                trunk: 0,
+                last_child: true,
                 is_context: false,
                 pinned: overlay.pinned,
                 snoozed_until: active_snooze(&tasks[idx].id, local_state, now),
@@ -638,5 +684,52 @@ mod tests {
         assert!(!key.matches("other", 3, 5));
         assert!(!key.matches("needle", 4, 5));
         assert!(!key.matches("needle", 3, 6));
+    }
+
+    /// The guide shape is what makes a child readable as a child. A tee means
+    /// "more siblings follow", a corner means "this subtree ends here", and a
+    /// trunk bit keeps an outer branch's line running past an inner subtree.
+    #[test]
+    fn tree_guides_distinguish_last_child_from_a_continuing_branch() {
+        let tasks = vec![
+            task("p1", "Alpha", None),
+            task("c1", "Alpha child one", Some("p1")),
+            task("c2", "Alpha child two", Some("p1")),
+            task("p2", "Beta", None),
+        ];
+        let state = LocalState::default();
+        let rows = &build_all_groups(&tasks, &state, Some(1), "")[TaskGroup::MyAction.index()];
+
+        assert_eq!(ids(rows, &tasks), vec!["p1", "c1", "c2", "p2"]);
+        // p1 has p2 after it, so p1 is not last; p2 is.
+        assert!(!rows[0].last_child);
+        assert!(rows[3].last_child);
+        // c1 has a sibling after it, c2 does not.
+        assert!(!rows[1].last_child);
+        assert!(rows[2].last_child);
+        // Both children sit under a root that still has a later sibling, so
+        // depth 0 needs a continuation line drawn through them.
+        assert_eq!(rows[1].trunk, 0b1);
+        assert_eq!(rows[2].trunk, 0b1);
+        // A root has no ancestor to draw a trunk for.
+        assert_eq!(rows[0].trunk, 0);
+    }
+
+    /// A subtree under the *last* root must not leave a dangling vertical line
+    /// running down the left of the pane.
+    #[test]
+    fn a_final_subtree_draws_no_trunk() {
+        let tasks = vec![
+            task("p1", "Alpha", None),
+            task("p2", "Beta", None),
+            task("c1", "Beta child", Some("p2")),
+        ];
+        let state = LocalState::default();
+        let rows = &build_all_groups(&tasks, &state, Some(1), "")[TaskGroup::MyAction.index()];
+
+        assert_eq!(ids(rows, &tasks), vec!["p1", "p2", "c1"]);
+        assert_eq!(rows[2].depth, 1);
+        assert_eq!(rows[2].trunk, 0, "nothing follows p2, so no line continues");
+        assert!(rows[2].last_child);
     }
 }

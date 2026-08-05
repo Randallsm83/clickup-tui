@@ -58,7 +58,6 @@ pub fn truncate_to_width(s: &str, max_cols: usize) -> String {
 }
 
 /// Truncate, then right-pad with spaces to exactly `cols` display columns.
-#[allow(dead_code)] // Phase 3 column layout consumes this.
 pub fn fit_to_width(s: &str, cols: usize) -> String {
     let mut out = truncate_to_width(s, cols);
     let width = display_width(&out);

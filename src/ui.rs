@@ -42,6 +42,10 @@ const STATUS_W: usize = 14;
 const TYPE_W: usize = 10;
 const CUSTOM_ID_W: usize = 10;
 
+/// Columns one nesting level costs inside the name cell: a two-cell guide
+/// (`├─`) plus a separating space.
+const INDENT_W: usize = 3;
+
 /// Render the entire UI.
 ///
 /// Takes `&mut App` for two reasons: the lists render through
@@ -613,11 +617,12 @@ fn plan_row_layout(area_width: u16, rows: &[Row], app: &App) -> RowLayout {
             + if cid { CUSTOM_ID_W + 1 } else { 0 }
     };
     // Optional-column visibility is shared across the list, so the deepest
-    // visible row decides whether those columns fit. Rendering still subtracts
-    // each row's own indentation rather than wasting the maximum on shallower rows.
+    // visible row decides whether those columns fit. Rendering still charges
+    // each row's own indent to its own name cell rather than reserving the
+    // maximum on every row.
     let max_indent = rows
         .iter()
-        .map(|row| row.depth.saturating_mul(2))
+        .map(|row| row.depth.saturating_mul(INDENT_W))
         .max()
         .unwrap_or(0);
     let name_budget = |status: bool, kind: bool, cid: bool| {
@@ -665,10 +670,6 @@ fn task_row_line(app: &App, row: &Row, layout: &RowLayout) -> Line<'static> {
     };
     spans.push(Span::styled(priority, priority_style));
     spans.push(Span::raw(" "));
-    let indent = (row.depth * 2).min(layout.name_width);
-    if indent > 0 {
-        spans.push(Span::raw(" ".repeat(indent)));
-    }
 
     if layout.show_status {
         spans.push(Span::styled(
@@ -694,6 +695,20 @@ fn task_row_line(app: &App, row: &Row, layout: &RowLayout) -> Line<'static> {
             Style::default().fg(theme::VIOLET),
         ));
         spans.push(Span::raw(" "));
+    }
+
+    // Hierarchy is drawn *inside* the name cell. Indenting the whole row is
+    // what pushed every fixed column out of alignment on child rows.
+    let levels = row.depth.min(layout.name_width / INDENT_W);
+    let indent = levels * INDENT_W;
+    if levels > 0 {
+        let mut guides = String::with_capacity(indent);
+        for depth in 0..levels - 1 {
+            let continues = depth < 32 && (row.trunk >> depth) & 1 == 1;
+            guides.push_str(if continues { "│  " } else { "   " });
+        }
+        guides.push_str(if row.last_child { "└─ " } else { "├─ " });
+        spans.push(Span::styled(guides, Style::default().fg(theme::MUTED)));
     }
 
     // A context row is an ancestor pulled in for structure, not work assigned
@@ -1263,5 +1278,106 @@ mod tests {
             rendered(&app).contains("OFFLINE - token rejected"),
             "the banner returns once the transient message is cleared"
         );
+    }
+
+    fn tree_task(id: &str, name: &str, parent: Option<&str>) -> crate::models::Task {
+        crate::models::Task {
+            id: id.to_string(),
+            name: name.to_string(),
+            status: "open".to_string(),
+            status_color: String::new(),
+            status_kind: "custom".to_string(),
+            list_name: "L".to_string(),
+            list_id: "1".to_string(),
+            due_date: None,
+            date_updated: None,
+            priority: None,
+            url: String::new(),
+            tags: Vec::new(),
+            description: None,
+            custom_item_id: None,
+            custom_id: Some("T-1".to_string()),
+            parent_id: parent.map(str::to_string),
+            top_level_parent: None,
+            assignee_ids: vec![1],
+            assignee_names: Vec::new(),
+            resolved: None,
+        }
+    }
+
+    fn rendered(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    /// Nesting used to indent the whole row, so a child's status, type and id
+    /// landed two columns right of its parent's and the list stopped being
+    /// scannable. Hierarchy belongs inside the name cell.
+    #[test]
+    fn a_child_row_does_not_shift_the_fixed_columns() {
+        let mut app = App::new(&crate::config::Config::default(), false);
+        app.user_id = Some(1);
+        app.set_tasks(vec![
+            tree_task("p", "Parent", None),
+            tree_task("c", "Child", Some("p")),
+        ]);
+        app.ensure_view();
+
+        let rows = app.rows().to_vec();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].depth, 1, "the child must actually be nested");
+
+        let layout = plan_row_layout(120, &rows, &app);
+        let parent = rendered(&task_row_line(&app, &rows[0], &layout));
+        let child = rendered(&task_row_line(&app, &rows[1], &layout));
+
+        // Display column at which each fixed cell's content begins.
+        let column_of = |line: &str, needle: &str| {
+            let at = line.find(needle).expect("column present");
+            text::display_width(&line[..at])
+        };
+        assert_eq!(column_of(&parent, "open"), column_of(&child, "open"));
+        assert_eq!(column_of(&parent, "T-1"), column_of(&child, "T-1"));
+
+        assert!(child.contains("└─ Child"), "child draws a guide: {child:?}");
+        assert!(!parent.contains('└'), "a root draws none: {parent:?}");
+    }
+
+    /// The indent is charged to the name cell, so it must never push the row
+    /// past the pane — at any depth, including deeper than the cell can hold.
+    #[test]
+    fn indentation_never_overflows_the_pane() {
+        let mut app = App::new(&crate::config::Config::default(), false);
+        app.user_id = Some(1);
+        app.set_tasks(vec![tree_task(
+            "p",
+            "A name long enough to need cutting",
+            None,
+        )]);
+        app.ensure_view();
+
+        for width in [MIN_WIDTH, 80, 200] {
+            for depth in 0..12 {
+                let row = Row {
+                    task_index: 0,
+                    depth,
+                    trunk: u32::MAX,
+                    last_child: depth % 2 == 0,
+                    is_context: false,
+                    pinned: false,
+                    snoozed_until: None,
+                };
+                let rows = [row.clone()];
+                let layout = plan_row_layout(width, &rows, &app);
+                let line = task_row_line(&app, &row, &layout);
+                assert!(
+                    line.width() <= (width - 2) as usize,
+                    "depth {depth} at width {width} overflowed: {}",
+                    line.width()
+                );
+            }
+        }
     }
 }
