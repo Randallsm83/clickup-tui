@@ -1,8 +1,13 @@
 //! Data models for tasks and local state
 
 use chrono::{DateTime, Utc};
+use ratatui::style::Color;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+/// Number of task groups. Kept in sync with `TaskGroup::all()`.
+#[allow(dead_code)] // Phase 3 build_all_groups consumes this.
+pub const GROUP_COUNT: usize = 5;
 
 /// Task group based on responsibility
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -13,8 +18,6 @@ pub enum TaskGroup {
     Backlog,
     Done,
     Snoozed,
-    /// Long-standing role/person type tasks (custom_item_id = 1020)
-    Person,
 }
 
 impl TaskGroup {
@@ -25,7 +28,6 @@ impl TaskGroup {
             TaskGroup::Backlog,
             TaskGroup::Done,
             TaskGroup::Snoozed,
-            TaskGroup::Person,
         ]
     }
 
@@ -36,7 +38,6 @@ impl TaskGroup {
             TaskGroup::Backlog => "Backlog",
             TaskGroup::Done => "Done",
             TaskGroup::Snoozed => "Snoozed",
-            TaskGroup::Person => "Person",
         }
     }
 
@@ -47,7 +48,6 @@ impl TaskGroup {
             TaskGroup::Backlog => 2,
             TaskGroup::Done => 3,
             TaskGroup::Snoozed => 4,
-            TaskGroup::Person => 5,
         }
     }
 
@@ -58,36 +58,142 @@ impl TaskGroup {
             2 => Some(TaskGroup::Backlog),
             3 => Some(TaskGroup::Done),
             4 => Some(TaskGroup::Snoozed),
-            5 => Some(TaskGroup::Person),
             _ => None,
+        }
+    }
+
+    /// The groups a user may map a status onto. `Snoozed` is excluded because it
+    /// is derived from the local overlay, never from a ClickUp status.
+    pub fn mappable() -> &'static [TaskGroup] {
+        &[
+            TaskGroup::MyAction,
+            TaskGroup::Waiting,
+            TaskGroup::Backlog,
+            TaskGroup::Done,
+        ]
+    }
+
+    /// The canonical name written into `config.toml`.
+    pub fn config_name(&self) -> &'static str {
+        match self {
+            TaskGroup::MyAction => "MyAction",
+            TaskGroup::Waiting => "Waiting",
+            TaskGroup::Backlog => "Backlog",
+            TaskGroup::Done => "Done",
+            TaskGroup::Snoozed => "Snoozed",
+        }
+    }
+
+    /// Parse a group name from config, forgivingly: case-insensitive and
+    /// ignoring spaces, underscores and hyphens, so `my action`, `my_action`
+    /// and `MYACTION` all work.
+    ///
+    /// `Snoozed` is deliberately rejected — it is overlay-derived, so mapping a
+    /// status onto it could never take effect.
+    pub fn parse_config_name(raw: &str) -> Result<TaskGroup, GroupParseError> {
+        let normalized: String = raw
+            .chars()
+            .filter(|c| !matches!(c, ' ' | '_' | '-'))
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        match normalized.as_str() {
+            "myaction" => Ok(TaskGroup::MyAction),
+            "waiting" => Ok(TaskGroup::Waiting),
+            "backlog" => Ok(TaskGroup::Backlog),
+            "done" => Ok(TaskGroup::Done),
+            "snoozed" => Err(GroupParseError::SnoozedNotMappable),
+            _ => Err(GroupParseError::Unknown),
         }
     }
 }
 
-/// Map ClickUp status to task group
-pub fn status_to_group(status: &str) -> TaskGroup {
-    let status_lower = status.to_lowercase();
-    match status_lower.as_str() {
-        // My Action - I need to do something
-        "in progress" | "to do" | "to-do" | "todo" => TaskGroup::MyAction,
-        "in review" | "review" | "to review" => TaskGroup::MyAction, // Reviews are actionable
+/// Why `TaskGroup::parse_config_name` rejected a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupParseError {
+    /// The name matched no group.
+    Unknown,
+    /// `Snoozed` is derived from the local overlay and cannot be mapped to.
+    SnoozedNotMappable,
+}
 
-        // Waiting - Ball in someone else's court
-        "blocked" => TaskGroup::Waiting, // Can't act until unblocked
-        "in testing" | "testing" => TaskGroup::Waiting,
-        "to validate" | "validation" | "pending review" => TaskGroup::Waiting,
+/// Where a task's group assignment came from. Rendered in the `M` overlay and
+/// in the preview's "why is this here" line, so it must be cached alongside the
+/// group itself — `ui` has no access to the status map and cannot re-derive it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GroupSource {
+    /// An explicit `[status_groups]` entry in config.toml.
+    UserConfig,
+    /// Derived from the ClickUp status `type` field.
+    StatusType,
+    /// Nothing matched; the task landed in the default group.
+    #[default]
+    Fallback,
+}
 
-        // Backlog - Not yet prioritized
-        "backlog" | "open" | "new" => TaskGroup::Backlog,
+impl GroupSource {
+    pub fn label(&self) -> &'static str {
+        match self {
+            GroupSource::UserConfig => "config",
+            GroupSource::StatusType => "api default",
+            GroupSource::Fallback => "fallback",
+        }
+    }
+}
 
-        // Done - Completed
-        "done" | "complete" | "completed" | "closed" => TaskGroup::Done,
-        "released" | "deployed" | "shipped" => TaskGroup::Done,
-        "cancelled" | "canceled" | "won't do" | "wontdo" => TaskGroup::Done,
-        "for reference" => TaskGroup::Done,
+/// Resolve a status to a group, and record which rule decided it.
+///
+/// Precedence:
+/// 1. an explicit user mapping keyed by lowercased status name;
+/// 2. the ClickUp status `type`;
+/// 3. `Backlog`.
+///
+/// `Waiting` has no type-based default on purpose: it is the judgement this app
+/// exists to capture, and only the user can make it.
+pub fn resolve_group(
+    status: &str,
+    status_kind: &str,
+    user_map: &HashMap<String, TaskGroup>,
+) -> (TaskGroup, GroupSource) {
+    if let Some(group) = user_map.get(&status.to_lowercase()) {
+        return (*group, GroupSource::UserConfig);
+    }
+    match status_kind {
+        "unstarted" | "open" => (TaskGroup::Backlog, GroupSource::StatusType),
+        "custom" => (TaskGroup::MyAction, GroupSource::StatusType),
+        "done" | "closed" => (TaskGroup::Done, GroupSource::StatusType),
+        _ => (TaskGroup::Backlog, GroupSource::Fallback),
+    }
+}
 
-        // Default to backlog for unknown statuses
-        _ => TaskGroup::Backlog,
+/// A single field update sent to ClickUp. The enum *is* the discriminator: each
+/// variant maps to exactly one JSON key, so no request ever carries two fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteValue {
+    Status(String),
+    Priority(Option<u8>),
+}
+
+impl WriteValue {
+    /// Human-readable description of the change, for status messages and undo.
+    pub fn describe(&self) -> String {
+        match self {
+            WriteValue::Status(s) => format!("status to \"{s}\""),
+            WriteValue::Priority(Some(p)) => {
+                format!("priority to {}", priority_label(Some(*p)).unwrap_or("?"))
+            }
+            WriteValue::Priority(None) => "priority cleared".to_string(),
+        }
+    }
+}
+
+/// Label for a ClickUp priority id.
+pub fn priority_label(priority: Option<u8>) -> Option<&'static str> {
+    match priority {
+        Some(1) => Some("Urgent"),
+        Some(2) => Some("High"),
+        Some(3) => Some("Normal"),
+        Some(4) => Some("Low"),
+        _ => None,
     }
 }
 
@@ -102,8 +208,20 @@ pub struct Task {
     pub status: String,
     /// List name the task belongs to
     pub list_name: String,
+    /// List ID — needed to resolve which statuses are legal for write-back
+    #[serde(default)]
+    pub list_id: String,
+    /// Status colour from the API, e.g. `#1090e0`
+    #[serde(default)]
+    pub status_color: String,
+    /// Status type: open | unstarted | custom | done | closed
+    #[serde(default)]
+    pub status_kind: String,
     /// Due date (Unix timestamp in ms)
     pub due_date: Option<i64>,
+    /// Last update (Unix timestamp in ms)
+    #[serde(default)]
+    pub date_updated: Option<i64>,
     /// Priority (1=Urgent, 2=High, 3=Normal, 4=Low)
     pub priority: Option<u8>,
     /// URL to open in browser
@@ -114,7 +232,7 @@ pub struct Task {
     /// Task description/content
     #[serde(default)]
     pub description: Option<String>,
-    /// Custom task type ID (e.g., 1020 = Back-End Developer/Person)
+    /// Custom task type ID, resolved against `WorkspaceMeta::task_types`
     #[serde(default)]
     pub custom_item_id: Option<u32>,
     /// Custom task ID (e.g., "PROJ-123")
@@ -123,52 +241,128 @@ pub struct Task {
     /// Parent task ID (if this is a subtask)
     #[serde(default)]
     pub parent_id: Option<String>,
+    /// Root of this task's subtask tree, per the API
+    #[serde(default)]
+    pub top_level_parent: Option<String>,
     /// Assignee user IDs
     #[serde(default)]
     pub assignee_ids: Vec<u64>,
+    /// Assignee usernames, parallel to `assignee_ids`
+    #[serde(default)]
+    pub assignee_names: Vec<String>,
+    /// Cached group resolution. Skipped on the wire, so anything that
+    /// introduces or replaces a `Task` must call `App::recompute_groups`
+    /// or the task silently falls into `Backlog`.
+    #[serde(skip)]
+    pub(crate) resolved: Option<(TaskGroup, GroupSource)>,
 }
 
 impl Task {
-    /// Get the task group based on status
+    /// The resolved group. A field read — resolution happens once per refresh.
     pub fn group(&self) -> TaskGroup {
-        status_to_group(&self.status)
+        self.resolved.map(|(g, _)| g).unwrap_or(TaskGroup::Backlog)
+    }
+
+    /// Why this task is in its group.
+    pub fn group_source(&self) -> GroupSource {
+        self.resolved
+            .map(|(_, s)| s)
+            .unwrap_or(GroupSource::Fallback)
+    }
+
+    /// Resolve and cache this task's group.
+    pub fn resolve(&mut self, user_map: &HashMap<String, TaskGroup>) {
+        self.resolved = Some(resolve_group(&self.status, &self.status_kind, user_map));
     }
 
     /// Get priority label
     pub fn priority_label(&self) -> Option<&'static str> {
-        match self.priority {
-            Some(1) => Some("Urgent"),
-            Some(2) => Some("High"),
-            Some(3) => Some("Normal"),
-            Some(4) => Some("Low"),
-            _ => None,
-        }
-    }
-
-    /// Check if this task is a subtask
-    pub fn is_subtask(&self) -> bool {
-        self.parent_id.is_some()
+        priority_label(self.priority)
     }
 
     /// Check if a user is assigned to this task
     pub fn is_assigned_to(&self, user_id: u64) -> bool {
         self.assignee_ids.contains(&user_id)
     }
+}
 
-    /// Get task type label based on custom_item_id
-    pub fn task_type_label(&self) -> Option<&'static str> {
-        match self.custom_item_id {
-            Some(0) => Some("Task"),
-            Some(1004) => Some("Bug"),
-            Some(1005) => Some("Milestone"),
-            Some(1006) => Some("Feature"),
-            Some(1007) => Some("Epic"),
-            Some(1008) => Some("Story"),
-            Some(1009) => Some("Spike"),
-            Some(1020) => Some("Person"),
-            Some(_) => Some("Custom"),
-            None => None,
+/// What the workspace itself says about a status, harvested from task payloads.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StatusMeta {
+    /// Original casing, for display.
+    pub name: String,
+    /// Hex colour from the API, e.g. `#1090e0`.
+    pub color: String,
+    /// open | unstarted | custom | done | closed
+    pub kind: String,
+}
+
+/// Workspace-derived metadata: task types and statuses as this workspace
+/// actually defines them, rather than as the app guesses.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorkspaceMeta {
+    /// Custom task type id -> name, from `GET /team/{id}/custom_item`.
+    #[serde(default)]
+    pub task_types: HashMap<u32, String>,
+    /// Lowercased status name -> metadata, harvested from task payloads.
+    #[serde(default)]
+    pub statuses: HashMap<String, StatusMeta>,
+    /// Parsed, legibility-corrected colours. Rebuilt after each refresh so the
+    /// hex is never reparsed per row per frame.
+    #[serde(skip)]
+    pub status_colors: HashMap<String, Color>,
+}
+
+impl WorkspaceMeta {
+    /// Label for a task type id. Returns `None` for an unknown id so the cell
+    /// renders blank — never the misleading string "Custom".
+    pub fn type_label(&self, id: Option<u32>) -> Option<&str> {
+        self.task_types.get(&id?).map(String::as_str)
+    }
+
+    /// Metadata for a status, by any casing.
+    pub fn status(&self, status: &str) -> Option<&StatusMeta> {
+        self.statuses.get(&status.to_lowercase())
+    }
+
+    /// Record the status carried by a task payload.
+    pub fn observe_status(&mut self, name: &str, color: &str, kind: &str) {
+        self.statuses
+            .entry(name.to_lowercase())
+            .or_insert_with(|| StatusMeta {
+                name: name.to_string(),
+                color: color.to_string(),
+                kind: kind.to_string(),
+            });
+    }
+
+    /// Resolved colour for a status, legibility-corrected. Falls back to
+    /// normal text colour — an unknown status must not look de-emphasised.
+    pub fn status_color(&self, status: &str) -> Color {
+        self.status_colors
+            .get(status)
+            .or_else(|| self.status_colors.get(&status.to_lowercase()))
+            .copied()
+            .unwrap_or(crate::theme::FG)
+    }
+
+    /// Parse every status hex once. `status_colors` is `#[serde(skip)]`, so
+    /// this must run after a fetch AND after loading the cache from disk, or
+    /// every status renders in the fallback colour.
+    pub fn rebuild_status_colors(&mut self) {
+        let mut colors = HashMap::with_capacity(self.statuses.len().saturating_mul(2));
+        for (lowercase, meta) in &self.statuses {
+            let Some(color) =
+                crate::theme::color_from_hex(&meta.color).map(crate::theme::ensure_legible)
+            else {
+                continue;
+            };
+            colors.insert(lowercase.clone(), color);
+            if meta.name != *lowercase {
+                colors.insert(meta.name.clone(), color);
+            }
         }
+        self.status_colors = colors;
     }
 }
 
@@ -180,8 +374,6 @@ pub struct TaskOverlay {
     pub pinned: bool,
     /// Snoozed until this date
     pub snoozed_until: Option<DateTime<Utc>>,
-    /// Custom sort order within group
-    pub sort_order: Option<u32>,
 }
 
 /// Local state for all tasks
@@ -226,31 +418,72 @@ impl LocalState {
             .map(|o| o.pinned)
             .unwrap_or(false)
     }
+
+    /// Whether a task is currently snoozed.
+    #[allow(dead_code)] // Phase 3 build_all_groups consumes this.
+    pub fn is_snoozed(&self, task_id: &str, now: DateTime<Utc>) -> bool {
+        self.overlays
+            .get(task_id)
+            .and_then(|o| o.snoozed_until)
+            .map(|u| u > now)
+            .unwrap_or(false)
+    }
 }
 
-/// Combined task with overlay for display
-#[derive(Debug, Clone)]
-pub struct DisplayTask {
-    pub task: Task,
-    pub overlay: TaskOverlay,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl DisplayTask {
-    pub fn new(task: Task, overlay: TaskOverlay) -> Self {
-        Self { task, overlay }
+    #[test]
+    fn status_color_cache_has_exact_and_case_insensitive_paths() {
+        let mut meta = WorkspaceMeta::default();
+        meta.observe_status("In Progress", "#ff0000", "custom");
+        meta.rebuild_status_colors();
+
+        assert!(meta.status_colors.contains_key("In Progress"));
+        assert!(meta.status_colors.contains_key("in progress"));
+        assert_eq!(
+            meta.status_color("In Progress"),
+            meta.status_color("IN PROGRESS")
+        );
     }
 
-    /// Determine the effective group (considering snooze)
-    pub fn effective_group(&self) -> TaskGroup {
-        if self
-            .overlay
-            .snoozed_until
-            .map(|u| u > Utc::now())
-            .unwrap_or(false)
-        {
-            TaskGroup::Snoozed
-        } else {
-            self.task.group()
+    /// The three-step precedence is the whole grouping contract: a user
+    /// override wins, then the API's status type, then Backlog.
+    #[test]
+    fn resolve_group_precedence_is_config_then_kind_then_fallback() {
+        let mut user_map = HashMap::new();
+        user_map.insert("in testing".to_string(), TaskGroup::Waiting);
+
+        // Config beats the status type, even when the type has an opinion.
+        assert_eq!(
+            resolve_group("In Testing", "custom", &user_map),
+            (TaskGroup::Waiting, GroupSource::UserConfig),
+            "the override key is matched case-insensitively"
+        );
+
+        // The status type beats the fallback.
+        for (kind, want) in [
+            ("unstarted", TaskGroup::Backlog),
+            ("open", TaskGroup::Backlog),
+            ("custom", TaskGroup::MyAction),
+            ("done", TaskGroup::Done),
+            ("closed", TaskGroup::Done),
+        ] {
+            assert_eq!(
+                resolve_group("anything", kind, &user_map),
+                (want, GroupSource::StatusType),
+                "status kind {kind:?}"
+            );
+        }
+
+        // An unknown or absent kind is Backlog, and says so.
+        for kind in ["", "no-such-kind"] {
+            assert_eq!(
+                resolve_group("anything", kind, &user_map),
+                (TaskGroup::Backlog, GroupSource::Fallback),
+                "status kind {kind:?}"
+            );
         }
     }
 }
