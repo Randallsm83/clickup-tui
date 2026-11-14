@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Verification harness for clickup-tui. See ../SKILL.md for usage.
+set -euo pipefail
+
+SKILL_DIR=$(cd "$(dirname "$0")/.." && pwd)
+REPO=$(cd "$SKILL_DIR/../../.." && pwd)
+STATE=${XDG_STATE_HOME:-$HOME/.local/state}/verify-clickup-tui
+BUILD=$STATE/build
+BIN=$BUILD/target/release/clickup-tui
+TOKEN_REF=${CLICKUP_TUI_TOKEN_REF:-}
+API=https://api.clickup.com/api/v2
+
+die() { echo "FAIL: $*" >&2; exit 1; }
+ok() { echo "OK: $*"; }
+
+source_hash() {
+  (cd "$REPO" && { if [[ -f Cargo.lock ]]; then echo Cargo.lock; fi; echo Cargo.toml; find src -type f; } | LC_ALL=C sort | xargs shasum -a 256) | shasum -a 256 | cut -c1-16
+}
+
+run_dir() {
+  [[ -n ${1:-} ]] || die "missing RUN_ID"
+  echo "$STATE/runs/$1"
+}
+
+# curl with the run's token passed on stdin (never on argv, never printed).
+# The config holds the op:// reference, which the app itself resolves the same way.
+api_get() {
+  local cfg=$1 path=$2 token
+  token=$(sed -n 's/^api_token = "\(.*\)"$/\1/p' "$cfg")
+  [[ $token == op://* ]] && token=$(op read --no-newline "$token")
+  printf 'header = "Authorization: %s"\n' "$token" |
+    curl -sS -K - -o /dev/stdout -w '\n%{http_code}' "$API$path"
+}
+
+cmd_build() {
+  mkdir -p "$BUILD/src"
+  # Build a copy so cargo never writes Cargo.lock or target/ into the checkout.
+  rsync -a --delete "$REPO/src/" "$BUILD/src/src/"
+  cp "$REPO/Cargo.toml" "$BUILD/src/Cargo.toml"
+  if [[ -f $REPO/Cargo.lock ]]; then cp "$REPO/Cargo.lock" "$BUILD/src/Cargo.lock"; fi
+  CARGO_TARGET_DIR=$BUILD/target cargo build --release --manifest-path "$BUILD/src/Cargo.toml"
+  source_hash > "$BUILD/source.sha"
+  git -C "$REPO" rev-parse --short HEAD > "$BUILD/git.rev" 2>/dev/null || echo unknown > "$BUILD/git.rev"
+  ok "built $BIN (source $(cat "$BUILD/source.sha"), HEAD $(cat "$BUILD/git.rev"))"
+}
+
+cmd_launch() {
+  local id=${1:-$(date +%Y%m%d-%H%M%S)-$$} dir cfgdir cfg resp code uid
+  dir=$(run_dir "$id")
+  [[ -e $dir ]] && die "run $id already exists at $dir"
+  [[ -x $BIN ]] || die "no binary; run: $0 build"
+  cfgdir=$dir/home/.config/clickup-tui
+  mkdir -p "$cfgdir" "$STATE/evidence/$id"
+  cfg=$cfgdir/config.toml
+  umask 077
+  [[ $TOKEN_REF == op://* ]] || die "export CLICKUP_TUI_TOKEN_REF as the op:// reference of the ClickUp personal token"
+  # No plaintext token on disk: config.toml carries the reference (README: 1Password references).
+  printf 'api_token = "%s"\nuser_id = ""\nteam_id = ""\nauto_refresh = true\n' "$TOKEN_REF" > "$cfg"
+  resp=$(api_get "$cfg" /user)
+  code=${resp##*$'\n'}
+  [[ $code == 200 ]] || { rm -rf "$dir"; die "GET /user returned HTTP $code"; }
+  uid=$(printf '%s' "${resp%$'\n'*}" | jq -r '.user.id')
+  [[ $uid =~ ^[0-9]+$ ]] || { rm -rf "$dir"; die "GET /user gave no numeric id"; }
+  sed "s/^user_id = \"\"$/user_id = \"$uid\"/" "$cfg" > "$cfg.tmp" && mv "$cfg.tmp" "$cfg"
+  echo "$id" > "$STATE/last-run"
+  ok "run $id ready: HOME=$dir/home user_id=$uid evidence=$STATE/evidence/$id"
+  echo "RUN_ID=$id"
+}
+
+cmd_doctor() {
+  local id=$1 dir cfg resp code uid want pid
+  dir=$(run_dir "$id"); cfg=$dir/home/.config/clickup-tui/config.toml
+  [[ -x $BIN ]] || die "binary missing at $BIN; run build"
+  [[ $(cat "$BUILD/source.sha") == "$(source_hash)" ]] || die "binary is stale vs checkout src; run build"
+  ok "binary $BIN matches checkout source $(cat "$BUILD/source.sha") (built at HEAD $(cat "$BUILD/git.rev"))"
+  [[ -f $cfg ]] || die "no config for run $id; run launch"
+  [[ -n $(find "$cfg" -perm 0600) ]] || die "config $cfg is not mode 600"
+  want=$(sed -n 's/^user_id = "\(.*\)"$/\1/p' "$cfg")
+  resp=$(api_get "$cfg" /user); code=${resp##*$'\n'}
+  [[ $code == 200 ]] || die "token rejected: GET /user HTTP $code"
+  uid=$(printf '%s' "${resp%$'\n'*}" | jq -r '.user.id')
+  [[ $uid == "$want" ]] || die "token user $uid != config user_id $want"
+  ok "token valid for user_id $uid"
+  resp=$(api_get "$cfg" /team); code=${resp##*$'\n'}
+  [[ $code == 200 ]] || die "GET /team HTTP $code"
+  ok "workspace reachable: $(printf '%s' "${resp%$'\n'*}" | jq -r '.teams | length') team(s), app uses the first"
+  if [[ -f $dir/tui.pid ]] && pid=$(cat "$dir/tui.pid") && kill -0 "$pid" 2>/dev/null; then
+    die "run $id already has a live TUI (pid $pid); do not double-drive it"
+  fi
+  ok "no live TUI for run $id; isolated HOME $dir/home"
+}
+
+cmd_drive() {
+  local id=$1 feature=${2:?feature name} dir cfg ref
+  shift 2
+  dir=$(run_dir "$id"); cfg=$dir/home/.config/clickup-tui/config.toml
+  [[ -f $cfg ]] || die "run $id not launched"
+  ref=$(sed -n 's/^api_token = "\(.*\)"$/\1/p' "$cfg")
+  # The app reads CLICKUP_API_TOKEN before config.toml (README "Token precedence"). op must run
+  # here under the real HOME; under the run's isolated HOME it reports "not signed in".
+  CLICKUP_API_TOKEN=$(op read --no-newline "$ref") || die "op read failed for the run's api_token reference"
+  export CLICKUP_API_TOKEN
+  uv run --quiet --with 'pyte==0.8.2' python3 "$SKILL_DIR/scripts/tui_drive.py" \
+    --bin "$BIN" --home "$dir/home" --pidfile "$dir/tui.pid" \
+    --out "$STATE/evidence/$id/$feature" --rev "$(cat "$BUILD/git.rev")" -- "$@"
+}
+
+cmd_cleanup() {
+  local id=$1 dir pid
+  dir=$(run_dir "$id")
+  if [[ -f $dir/tui.pid ]] && pid=$(cat "$dir/tui.pid") && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid"; ok "killed TUI pid $pid"
+  fi
+  rm -rf "$dir"
+  ok "removed $dir (isolated HOME: config, cache, state, workspace metadata)"
+  if [[ -d $STATE/evidence/$id ]]; then
+    ok "evidence kept: $STATE/evidence/$id ($(find "$STATE/evidence/$id" -type f | wc -l | tr -d ' ') files)"
+  else
+    echo "WARN: no evidence at $STATE/evidence/$id"
+  fi
+}
+
+case ${1:-} in
+  build) cmd_build ;;
+  launch) shift; cmd_launch "$@" ;;
+  doctor) shift; cmd_doctor "$@" ;;
+  drive) shift; cmd_drive "$@" ;;
+  cleanup) shift; cmd_cleanup "$@" ;;
+  *) echo "usage: $0 build | launch [RUN_ID] | doctor RUN_ID | drive RUN_ID FEATURE < steps | cleanup RUN_ID" >&2; exit 2 ;;
+esac
