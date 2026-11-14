@@ -76,20 +76,21 @@ EOF
 | --- | --- |
 | `wait REGEX [TIMEOUT_S]` | block until the rendered screen matches (default 30 s), then let it settle |
 | `expect REGEX` / `expect-not REGEX` | assert on the current screen |
-| `key NAME` | one key: a character, or `Enter Esc Tab BackTab Backspace Up Down C-d C-u C-c` |
-| `type TEXT` | literal characters; only while the search box or the snooze prompt is open |
+| `key NAME` | one key: `Enter Esc Tab BackTab Backspace Up Down C-d C-u C-c`, or exactly one printable non-space character |
+| `type TEXT` | non-empty printable text, no control characters; only while the search box or the snooze prompt is open |
 | `snap NAME` | write the screen to `evidence/<RUN_ID>/<feature>/NAME.txt` |
 | `state NAME [FILE]` | copy `FILE` (default `local_state.json`) from the run's config dir to `evidence/…/NAME.FILE`; `api_token` lines are dropped |
 | `sleep SECONDS` | keep reading output for a while |
 
-Refusals (the step fails with the reason):
+Every step is checked before the app starts. A script with a statically invalid step exits 2 with `RESULT FAIL step N: … (nothing was started)`. Screen-dependent checks (`Enter`, `type`) run at the step and fail it with the reason:
 
 - `key o` opens the user's real browser.
 - `key y` overwrites the real clipboard.
 - `key c` and `key P` open the status and priority pickers, whose commit PUTs to ClickUp.
 - `key u` undoes such a write.
 - `key Enter` is refused unless the snooze prompt (`Days: … [Esc] cancel  [Enter] confirm`) or a `Map status "…" to group` picker is open. In the list and in search, `Enter` opens the browser.
-- `type` is refused unless the search box or the snooze prompt is open, so typed letters can never land in normal mode as `c`, `P` or `u`.
+- Any other `key` argument that is not a name above or a single printable non-space character, for example `key cP` or `key Enterr`, is never sent verbatim.
+- `type` is refused when empty or when it holds a control character: an embedded Esc or CR could leave the prompt and turn the following characters into list keys. It is also refused unless the search box or the snooze prompt is open, so typed letters can never land in normal mode as `c`, `P` or `u`.
 
 Arguments after `--` go to the app, for example `-- --offline`.
 

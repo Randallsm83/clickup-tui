@@ -7,18 +7,25 @@ Step lines (blank lines and `#` comments ignored):
   wait REGEX [TIMEOUT_S]   block until the rendered screen matches (default 30s)
   expect REGEX             assert the current screen matches
   expect-not REGEX         assert the current screen does not match
-  key NAME                 one key: a char, or Enter Esc Tab BackTab Backspace Up Down C-d C-u C-c
-  type TEXT                literal text; only while the search box or the snooze prompt is open
+  key NAME                 one key: Enter Esc Tab BackTab Backspace Up Down C-d C-u C-c, or exactly
+                           one printable non-space character
+  type TEXT                non-empty printable text (no control characters); only while the search
+                           box or the snooze prompt is open
   snap NAME                save the screen to OUT/NAME.txt
   state NAME [FILE]        copy FILE from the run's config dir (default local_state.json) to
                            OUT/NAME.FILE; api_token lines are dropped from config.toml
   sleep SECONDS
 
-Guards (the run reads the live workspace, so nothing may write to it or to the user's desktop):
+Guards (the run reads the live workspace, so nothing may write to it or to the user's desktop).
+Every step is validated before the app is forked; an invalid script exits 2 and nothing is started.
   key o / y / c / P / u    always refused: browser, clipboard, status/priority pickers (their
                            commit PUTs to ClickUp), undo of such a write
+  key <other>              refused unless a KEYS name or one printable non-space character, so a
+                           multi-character argument such as `cP` can never be sent verbatim
   key Enter                only in the snooze prompt or the "Map status ... to group" picker
                            (Enter opens the browser in the list and in search)
+  type                     refused when empty or holding a control character (an embedded Esc or
+                           CR could leave the prompt and turn later characters into list keys)
 """
 import argparse, atexit, datetime, fcntl, os, pty, re, select, shutil, signal, struct, sys, termios, time
 
@@ -50,6 +57,31 @@ def note(msg):
     print(line)
     log.write(line + "\n")
     log.flush()
+
+def step_error(op, arg):
+    """Static refusal of a step that could send anything but one known, allowed key."""
+    if op == "key":
+        if arg in REFUSED:
+            return f"key {arg!r} refused (browser, clipboard or a ClickUp write)"
+        if arg not in KEYS and not (len(arg) == 1 and arg.isprintable() and arg != " "):
+            return f"key {arg!r} refused: not a known key name or a single printable character"
+    elif op == "type":
+        if not arg or any(not ch.isprintable() for ch in arg):
+            return "type refused: empty text or a control character (it could leave the prompt)"
+    return None
+
+
+# Validate every step before the app starts, so a bad script never reaches the live workspace.
+STEPS = [l.rstrip("\n") for l in sys.stdin]
+for n, line in enumerate(STEPS, 1):
+    if not line.strip() or line.lstrip().startswith("#"):
+        continue
+    op, _, arg = line.strip().partition(" ")
+    err = step_error(op, arg)
+    if err:
+        note(f"RESULT FAIL step {n}: {err} (nothing was started)")
+        sys.exit(2)
+
 
 
 screen = pyte.Screen(COLS, ROWS)
@@ -129,7 +161,7 @@ def send(b):
 
 
 failed = None
-for n, line in enumerate(sys.stdin, 1):
+for n, line in enumerate(STEPS, 1):
     line = line.rstrip("\n")
     if not line.strip() or line.lstrip().startswith("#"):
         continue
@@ -153,15 +185,17 @@ for n, line in enumerate(sys.stdin, 1):
             failed = f"step {n}: screen unexpectedly matches /{arg}/"
     elif op == "key":
         screen_now = text()
-        if arg in REFUSED:
-            failed = f"step {n}: key {arg!r} refused (browser, clipboard or a ClickUp write)"
+        if step_error(op, arg):
+            failed = f"step {n}: {step_error(op, arg)}"
         elif arg == "Enter" and not (SNOOZE_CUE.search(screen_now) or GROUP_PICKER_CUE.search(screen_now)):
             failed = f"step {n}: Enter refused outside the snooze prompt and group picker (it opens the browser)"
         else:
             send(KEYS.get(arg, arg.encode()))
     elif op == "type":
         screen_now = text()
-        if not (SEARCH_CUE.search(screen_now) or SNOOZE_CUE.search(screen_now)):
+        if step_error(op, arg):
+            failed = f"step {n}: {step_error(op, arg)}"
+        elif not (SEARCH_CUE.search(screen_now) or SNOOZE_CUE.search(screen_now)):
             failed = f"step {n}: type refused: neither the search box nor the snooze prompt is open"
         else:
             for ch in arg:
