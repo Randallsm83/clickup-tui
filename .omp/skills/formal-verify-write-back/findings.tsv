@@ -1,0 +1,4 @@
+# Rules the current code breaks, already reported. SKILL.md describes each one.
+# <id><TAB><config in model/><TAB><states in TLC's shortest trace>
+F1	ViewMatchesClickUp	8
+F2	ViewMatchesAfterLostAck	4
