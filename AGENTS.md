@@ -29,6 +29,10 @@ cargo check
 cargo fmt -- --check
 ```
 
+CLI flags (`--setup`, `--token`, `--offline`, `--show-user-id`, `--config-path`) are documented in `HELP` in `src/cli.rs` and in README "CLI flags".
+
+Two repo-local skills verify changes beyond the gate: `.omp/skills/verify-clickup-tui/SKILL.md` drives the real TUI in an isolated PTY with the ClickUp write keys refused, and `.omp/skills/formal-verify-write-back/SKILL.md` model-checks the status/priority write-back path (run it before finishing any change to writes, undo, or refresh handling).
+
 ## Modules
 
 - `main.rs` — argv dispatch, startup order, the `select!` event loop, and every key binding's match arm.
@@ -86,6 +90,7 @@ All colors live in `theme.rs` as `Color::Rgb` constants — no terminal-dependen
 
 All files live in `~/.config/clickup-tui/` (XDG-style, all platforms):
 - `config.toml` — `api_token`, `user_id`, `team_id`, `auto_refresh`, `[status_groups]` (read with `toml`, written with `toml_edit` so comments and unknown keys survive)
+  - The environment variable `CLICKUP_API_TOKEN` is consulted before `api_token` (trimmed; whitespace-only counts as unset), and either may be an `op://` reference — see README "Token precedence".
 - `local_state.json` — per-task pins and snooze dates + last refresh timestamp (JSON via `serde`)
 - `tasks_cache.json` — full task list for offline/startup (JSON via `serde`)
 - `workspace_meta.json` — workspace task types, statuses, and status colours, so an offline start renders real labels
